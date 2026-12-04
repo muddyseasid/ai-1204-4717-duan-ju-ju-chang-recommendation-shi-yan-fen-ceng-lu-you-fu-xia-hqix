@@ -1,0 +1,65 @@
+{
+  "scenario": "degraded_edge_scenarios",
+  "description": "异常/脏数据压测集：互斥域循环引用、排期重叠、全零付费与空曝光、未来记录防穿越",
+  "cyclic_domains": [
+    {
+      "domain_id": "loop_alpha",
+      "parent_domain_id": "loop_gamma",
+      "layer_name": "cycle_layer_a",
+      "traffic_slots": 2000,
+      "salt": "cyc_a"
+    },
+    {
+      "domain_id": "loop_beta",
+      "parent_domain_id": "loop_alpha",
+      "layer_name": "cycle_layer_b",
+      "traffic_slots": 2000,
+      "salt": "cyc_b"
+    },
+    {
+      "domain_id": "loop_gamma",
+      "parent_domain_id": "loop_beta",
+      "layer_name": "cycle_layer_c",
+      "traffic_slots": 2000,
+      "salt": "cyc_c"
+    }
+  ],
+  "overlapping_schedules": [
+    {
+      "experiment_id": "exp_overlap_early",
+      "domain_id": "paywall_teaser_domain",
+      "treatment_weights": {"control": 0.5, "treatment_discount_a": 0.5},
+      "target_tiers": ["free", "trial"],
+      "target_cohorts": ["returning"],
+      "start_ts": 1760000000,
+      "end_ts": 1760050000,
+      "salt": "ov_salt_1"
+    },
+    {
+      "experiment_id": "exp_overlap_late",
+      "domain_id": "paywall_teaser_domain",
+      "treatment_weights": {"control": 0.5, "treatment_bundle_b": 0.5},
+      "target_tiers": ["free", "trial"],
+      "target_cohorts": ["returning"],
+      "start_ts": 1760030000,
+      "end_ts": 1760090000,
+      "salt": "ov_salt_2"
+    }
+  ],
+  "zero_pay_and_empty_buckets": {
+    "expected_weights": {"control": 0.5, "treatment_zero_pay": 0.5},
+    "empty_observations": [
+      {"variant": "control", "exposures": 0, "bounces": 0, "completions": 0, "paid_users": 0, "paid_cents": 0},
+      {"variant": "treatment_zero_pay", "exposures": 0, "bounces": 0, "completions": 0, "paid_users": 0, "paid_cents": 0}
+    ],
+    "zero_pay_observations": [
+      {"variant": "control", "exposures": 40, "bounces": 4, "completions": 31, "paid_users": 0, "paid_cents": 0},
+      {"variant": "treatment_zero_pay", "exposures": 42, "bounces": 5, "completions": 32, "paid_users": 0, "paid_cents": 0}
+    ]
+  },
+  "future_leakage_watch_events": [
+    {"event_id": "pit_pre_1", "viewer_id": "pit_u1", "experiment_id": "exp_pit_guard", "variant": "control", "drama_id": "dr_01", "episode_no": 1, "event_ts": 1759990000, "watch_seconds": 80, "duration_seconds": 100, "bounced": 0, "paid_cents": 0},
+    {"event_id": "pit_in_1", "viewer_id": "pit_u1", "experiment_id": "exp_pit_guard", "variant": "control", "drama_id": "dr_01", "episode_no": 2, "event_ts": 1760001000, "watch_seconds": 82, "duration_seconds": 100, "bounced": 0, "paid_cents": 0},
+    {"event_id": "pit_future_tamper", "viewer_id": "pit_u1", "experiment_id": "exp_pit_guard", "variant": "control", "drama_id": "dr_01", "episode_no": 3, "event_ts": 1760095000, "watch_seconds": 5, "duration_seconds": 100, "bounced": 1, "paid_cents": 0}
+  ]
+}

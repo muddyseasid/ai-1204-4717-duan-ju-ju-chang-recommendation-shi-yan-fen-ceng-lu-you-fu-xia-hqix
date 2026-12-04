@@ -1,0 +1,102 @@
+{
+  "scenario": "theater_domains_baseline",
+  "description": "短剧剧场推荐实验标准互斥域拓扑与排期基线",
+  "domains": [
+    {
+      "domain_id": "theater_root",
+      "parent_domain_id": null,
+      "layer_name": "global_theater_root",
+      "traffic_slots": 10000,
+      "salt": "root_salt_2026q4_v1",
+      "metadata": {
+        "channel": "shortplay_main_feed",
+        "owner": "rec_rank_team"
+      }
+    },
+    {
+      "domain_id": "feed_rank_domain",
+      "parent_domain_id": "theater_root",
+      "layer_name": "ranking_mutual_excl",
+      "traffic_slots": 5000,
+      "salt": "feed_rank_salt_a19",
+      "metadata": {
+        "channel": "home_waterfall",
+        "objective": "episode_completion"
+      }
+    },
+    {
+      "domain_id": "hook_coldstart_domain",
+      "parent_domain_id": "theater_root",
+      "layer_name": "coldstart_mutual_excl",
+      "traffic_slots": 3000,
+      "salt": "hook_cs_salt_b07",
+      "metadata": {
+        "channel": "first_3ep_hook",
+        "objective": "new_viewer_retention"
+      }
+    },
+    {
+      "domain_id": "paywall_teaser_domain",
+      "parent_domain_id": "theater_root",
+      "layer_name": "monetization_mutual_excl",
+      "traffic_slots": 2000,
+      "salt": "paywall_salt_c44",
+      "metadata": {
+        "channel": "ep10_unlock_gate",
+        "objective": "episode_unlock_conversion"
+      }
+    },
+    {
+      "domain_id": "feed_rerank_sub",
+      "parent_domain_id": "feed_rank_domain",
+      "layer_name": "diversity_rerank_layer",
+      "traffic_slots": 2500,
+      "salt": "rerank_sub_salt_d12",
+      "metadata": {
+        "channel": "genre_diversity_slot",
+        "objective": "genre_switch_rate"
+      }
+    }
+  ],
+  "schedules": [
+    {
+      "experiment_id": "exp_feed_rank_v2",
+      "domain_id": "feed_rank_domain",
+      "treatment_weights": {
+        "control": 0.5,
+        "treatment_cliffhanger_boost": 0.5
+      },
+      "target_tiers": ["free", "trial", "vip_silver", "vip_gold"],
+      "target_cohorts": ["new_7d", "returning"],
+      "start_ts": 1760000000,
+      "end_ts": 1760086400,
+      "salt": "exp_salt_rank_201"
+    },
+    {
+      "experiment_id": "exp_feed_rank_v3_next",
+      "domain_id": "feed_rank_domain",
+      "treatment_weights": {
+        "control": 0.5,
+        "treatment_long_seq_rank": 0.5
+      },
+      "target_tiers": ["free", "trial", "vip_silver", "vip_gold"],
+      "target_cohorts": ["new_7d", "returning"],
+      "start_ts": 1760086400,
+      "end_ts": 1760172800,
+      "salt": "exp_salt_rank_302"
+    },
+    {
+      "experiment_id": "exp_coldstart_hook_v1",
+      "domain_id": "hook_coldstart_domain",
+      "treatment_weights": {
+        "control": 0.5,
+        "treatment_fast_climax": 0.5
+      },
+      "target_tiers": ["free", "trial"],
+      "target_cohorts": ["new_7d"],
+      "start_ts": 1760000000,
+      "end_ts": 1760172800,
+      "salt": "exp_salt_hook_108"
+    }
+  ]
+}

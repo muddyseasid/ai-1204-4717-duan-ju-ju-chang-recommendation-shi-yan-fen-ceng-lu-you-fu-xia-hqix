@@ -1,0 +1,17 @@
+services:
+  shortplay-ab-gate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18217:8000"
+    environment:
+      PYTHONPATH: /app/src
+      GATE_DB_PATH: /app/data/shortplay_gate.sqlite3
+      GATE_POLICY_PATH: /app/configs/gate_policy.json
+    volumes:
+      - gate_state:/app/data
+    restart: unless-stopped
+
+volumes:
+  gate_state:
