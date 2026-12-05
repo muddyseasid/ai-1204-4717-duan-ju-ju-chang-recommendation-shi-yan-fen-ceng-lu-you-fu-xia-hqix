@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .audience_filter import AudienceFilterService, ExperimentSchedule, ViewerProfile
+from .binge_guard import BingeGuardService
 from .core.gate_store import GateStore, OptimisticLockConflict, load_policy_config
 from .domain_partition import DomainCycleError, DomainPartitionService, DomainSpec
 from .imbalance_probe import BucketObservation, ImbalanceProbeService
@@ -205,6 +206,145 @@ def run_degraded_scenario(db_path: str = ":memory:") -> dict[str, Any]:
         store.close()
 
 
+def run_binge_scenario(db_path: str = ":memory:") -> dict[str, Any]:
+    """Run the M8 binge-chain guard pack: trap scenarios, rerun consistency, and docket.
+
+    For every packed scenario the pure BingeGuard pipeline is executed twice
+    (original order vs reversed batch) and the full report dictionaries plus SHA-256
+    fingerprints must match. The flagship depth-activity-shift scenario additionally
+    goes through the real RolloutDocketService on two independent stores to prove the
+    published docket decision and receipt hash are rerun-stable.
+    """
+    pack = _load_json("binge_chain_pack.json")
+    guard = BingeGuardService(policy=load_policy_config())
+    scenario_results: dict[str, Any] = {}
+    all_rerun_consistent = True
+
+    for name, scenario in pack["scenarios"].items():
+        report = guard.analyze_payload(scenario)
+        reversed_payload = dict(scenario)
+        reversed_payload["watch_events"] = list(reversed(scenario["watch_events"]))
+        rerun = guard.analyze_payload(reversed_payload)
+        dict_identical = report.to_dict() == rerun.to_dict()
+        fingerprint_identical = report.fingerprint == rerun.fingerprint
+        rerun_consistent = dict_identical and fingerprint_identical
+        all_rerun_consistent = all_rerun_consistent and rerun_consistent
+
+        expected = scenario.get("expected", {})
+        expectation_checks: dict[str, bool] = {}
+        if "probe_status" in expected:
+            expectation_checks["probe_status"] = report.probe.status_code == expected["probe_status"]
+        if "srm_alert" in expected:
+            expectation_checks["srm_alert"] = report.probe.srm_alert == bool(expected["srm_alert"])
+        if "cluster_verdict" in expected:
+            expectation_checks["cluster_verdict"] = report.verdict.verdict == expected["cluster_verdict"]
+        if "naive_row_verdict" in expected and report.naive_verdict is not None:
+            expectation_checks["naive_row_verdict"] = (
+                report.naive_verdict.verdict == expected["naive_row_verdict"]
+            )
+
+        scenario_results[name] = {
+            "title": scenario.get("title", ""),
+            "event_count": len(scenario["watch_events"]),
+            "fingerprint": report.fingerprint,
+            "probe_status": report.probe.status_code,
+            "srm_alert": report.probe.srm_alert,
+            "activity_depth_shift": report.probe.activity_shift.shift_detected,
+            "depth_ratio": round(report.probe.activity_shift.depth_ratio, 4),
+            "traffic_srm": {
+                "status": report.probe.traffic_srm.status_code,
+                "chi_square": round(report.probe.traffic_srm.chi_square, 6),
+                "p_value": round(report.probe.traffic_srm.p_value, 8),
+                "viewer_total": report.probe.traffic_srm.total_exposures,
+            },
+            "record_srm": {
+                "chi_square": round(report.probe.record_srm.chi_square, 6),
+                "p_value": round(report.probe.record_srm.p_value, 8),
+                "row_total": report.probe.record_srm.total_exposures,
+            },
+            "cluster_verdict": report.verdict.verdict,
+            "cluster_effect": round(report.verdict.cuped_effect, 6),
+            "cluster_p_value": round(report.verdict.always_valid_p, 8),
+            "cluster_ci": [round(report.verdict.ci_low, 6), round(report.verdict.ci_high, 6)],
+            "naive_row_verdict": report.naive_verdict.verdict if report.naive_verdict else None,
+            "arm_viewers": {v: p.viewer_count for v, p in sorted(report.arms.items())},
+            "arm_episode_rows": {v: p.episode_count for v, p in sorted(report.arms.items())},
+            "chain_count": len(report.chains),
+            "rerun_dict_identical": dict_identical,
+            "rerun_fingerprint_identical": fingerprint_identical,
+            "expectation_checks": expectation_checks,
+            "expectations_met": all(expectation_checks.values()) if expectation_checks else True,
+        }
+
+    # Full publish-order entry for the flagship depth-shift scenario.
+    flagship = pack["scenarios"]["depth_activity_shift"]
+    docket_store = GateStore(db_path)
+    try:
+        docket_svc = RolloutDocketService(docket_store)
+        docket_svc.domains.publish_topology(
+            [DomainSpec.from_dict(pack["domain"])], now_ts=1759990000
+        )
+        docket_svc.audience.register_schedules([ExperimentSchedule.from_dict(pack["schedule"])])
+        docket_svc.evaluator.ingest_watch_logs(flagship["watch_events"])
+        report1 = docket_svc.evaluate_and_issue_docket(
+            domain_id=pack["domain"]["domain_id"],
+            experiment_id=flagship["experiment_id"],
+            launch_ts=int(flagship["launch_ts"]),
+            eval_end_ts=int(flagship["eval_end_ts"]),
+            now_ts=1760040000,
+        )
+        docket_summary_1 = {
+            "docket_id": report1.docket.docket_id,
+            "decision": report1.docket.decision,
+            "srm_status": report1.docket.srm_status,
+            "eval_verdict": report1.docket.eval_verdict,
+            "receipt_hash": report1.docket.receipt_hash,
+            "receipt_valid": report1.verification.valid,
+            "killswitch_tripped": docket_svc.killswitch.get_state(pack["domain"]["domain_id"]).tripped,
+            "binge_fingerprint": report1.binge_report["fingerprint"] if report1.binge_report else None,
+        }
+    finally:
+        docket_store.close()
+
+    # Independent store + reversed batch must reproduce the exact docket business result.
+    rerun_store = GateStore(":memory:")
+    try:
+        rerun_svc = RolloutDocketService(rerun_store)
+        rerun_svc.domains.publish_topology(
+            [DomainSpec.from_dict(pack["domain"])], now_ts=1759990000
+        )
+        rerun_svc.audience.register_schedules([ExperimentSchedule.from_dict(pack["schedule"])])
+        rerun_svc.evaluator.ingest_watch_logs(list(reversed(flagship["watch_events"])))
+        report2 = rerun_svc.evaluate_and_issue_docket(
+            domain_id=pack["domain"]["domain_id"],
+            experiment_id=flagship["experiment_id"],
+            launch_ts=int(flagship["launch_ts"]),
+            eval_end_ts=int(flagship["eval_end_ts"]),
+            now_ts=1760040000,
+        )
+        docket_rerun_consistent = (
+            report2.docket.decision == docket_summary_1["decision"]
+            and report2.docket.srm_status == docket_summary_1["srm_status"]
+            and report2.docket.eval_verdict == docket_summary_1["eval_verdict"]
+            and report2.docket.receipt_hash == docket_summary_1["receipt_hash"]
+            and (report2.binge_report["fingerprint"] == docket_summary_1["binge_fingerprint"])
+        )
+    finally:
+        rerun_store.close()
+
+    all_expectations_met = all(s["expectations_met"] for s in scenario_results.values())
+    return {
+        "mode": "binge",
+        "pack": pack["scenario"],
+        "scenario_count": len(scenario_results),
+        "scenarios": scenario_results,
+        "all_rerun_consistent": all_rerun_consistent,
+        "all_expectations_met": all_expectations_met,
+        "flagship_docket": docket_summary_1,
+        "flagship_docket_rerun_consistent": docket_rerun_consistent,
+    }
+
+
 def _bootstrap_if_empty(store: GateStore) -> None:
     if store.list_domain_nodes():
         return
@@ -231,6 +371,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_deg = sub.add_parser("degraded", help="运行循环域、排期重叠、全零付费与防穿越异常降级压测")
     p_deg.add_argument("--db", default=":memory:", help="SQLite 数据库路径")
+
+    p_binge = sub.add_parser(
+        "binge",
+        help="运行连刷多集感知闸门陷阱包：双轨 SRM、簇序贯置信带、放量门槛与重跑一致性",
+    )
+    p_binge.add_argument("--db", default=":memory:", help="发布单演示使用的 SQLite 数据库路径")
 
     p_route = sub.add_parser("route", help="执行单个剧场会话的互斥域确定性分流")
     p_route.add_argument("--db", default=":memory:")
@@ -275,6 +421,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "degraded":
         payload = run_degraded_scenario(db_path=args.db)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "binge":
+        payload = run_binge_scenario(db_path=args.db)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 

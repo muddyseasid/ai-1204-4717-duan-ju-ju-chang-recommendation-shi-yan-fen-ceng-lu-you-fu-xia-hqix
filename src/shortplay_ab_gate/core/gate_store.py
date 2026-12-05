@@ -37,6 +37,14 @@ DEFAULT_POLICY: dict[str, Any] = {
     "fallback_variant": "control",
     "allowed_tiers": ["free", "trial", "vip_silver", "vip_gold"],
     "allowed_cohorts": ["new_7d", "returning", "dormant"],
+    # M8 binge_guard: viewer-cluster sampling unit and tail-resistant depth weights.
+    "binge_aware_gate": True,
+    "binge_episode_cap": 8,
+    "heavy_viewer_episodes": 20,
+    "depth_shift_ratio": 1.25,
+    "min_viewers_per_arm": 10,
+    "min_srm_viewers_total": 20,
+    "min_srm_record_rows": 20,
 }
 
 

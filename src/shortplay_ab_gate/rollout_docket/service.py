@@ -7,6 +7,7 @@ from typing import Any
 
 from ..audience_filter.contracts import ViewerProfile
 from ..audience_filter.service import AudienceFilterService
+from ..binge_guard.service import BingeGuardService
 from ..core.gate_store import GateStore, load_policy_config
 from ..domain_partition.contracts import DomainValidationError
 from ..domain_partition.service import DomainPartitionService
@@ -42,6 +43,8 @@ class RolloutDocketService:
         self.probe = ImbalanceProbeService(store, policy=self.policy)
         self.evaluator = SequentialEvalService(store, policy=self.policy)
         self.killswitch = KillswitchService(store, policy=self.policy)
+        # M8: binge-chain aware viewer-cluster gate (dual-track SRM + cluster mSPRT).
+        self.binge = BingeGuardService(store, policy=self.policy)
 
     def evaluate_and_issue_docket(
         self,
@@ -52,8 +55,17 @@ class RolloutDocketService:
         eval_end_ts: int,
         sample_viewers: list[ViewerProfile] | None = None,
         now_ts: int | None = None,
+        binge_aware: bool | None = None,
     ) -> RolloutGateReport:
-        """Execute full SRM + PIT mSPRT + killswitch + post-gate routing verification and issue docket."""
+        """Execute full SRM + PIT mSPRT + killswitch + post-gate routing verification and issue docket.
+
+        By default (policy ``binge_aware_gate`` != False) the gate uses the M8
+        binge-chain viewer-cluster pipeline: SRM is decided on distinct randomized
+        viewers (episode rows only diagnose activity depth) and the sequential band is
+        computed on capped viewer clusters, so long binge tails cannot fake imbalance
+        or prematurely satisfy the rollout threshold. Pass ``binge_aware=False`` to
+        reproduce the legacy episode-row independent-sample path.
+        """
         domain = self.domains.get_domain(domain_id)
         if domain is None:
             raise DomainValidationError(f"Cannot issue docket for unknown domain '{domain_id}'")
@@ -62,16 +74,40 @@ class RolloutDocketService:
         overlap_audit = self.audience.audit_domain_overlaps(domain_id)
         schedule_conflicted = experiment_id in overlap_audit.conflicted_experiment_ids
 
-        srm_result = self.probe.probe_from_watch_events(
-            experiment_id=experiment_id,
-            start_ts=launch_ts,
-            end_ts=eval_end_ts,
+        use_binge = (
+            bool(self.policy.get("binge_aware_gate", True))
+            if binge_aware is None
+            else bool(binge_aware)
         )
-        seq_verdict = self.evaluator.evaluate_experiment(
-            experiment_id=experiment_id,
-            launch_ts=launch_ts,
-            eval_end_ts=eval_end_ts,
-        )
+        binge_report = None
+        if use_binge:
+            # M8 path: one deterministic pass over all stored rows feeds chain
+            # segmentation, viewer-cluster aggregation, dual-track SRM and cluster mSPRT.
+            binge_report = self.binge.analyze_from_store(
+                experiment_id=experiment_id,
+                launch_ts=launch_ts,
+                eval_end_ts=eval_end_ts,
+            )
+            # The breaker only ever sees the authoritative viewer-unit SRM result,
+            # so ACTIVITY_DEPTH_SHIFT (row noise from binge depth) cannot trip it.
+            srm_result = binge_report.probe.traffic_srm
+            seq_verdict = binge_report.verdict
+            srm_status_for_decision = binge_report.probe.status_code
+            sampling_unit = "viewer_cluster_capped"
+        else:
+            srm_result = self.probe.probe_from_watch_events(
+                experiment_id=experiment_id,
+                start_ts=launch_ts,
+                end_ts=eval_end_ts,
+            )
+            seq_verdict = self.evaluator.evaluate_experiment(
+                experiment_id=experiment_id,
+                launch_ts=launch_ts,
+                eval_end_ts=eval_end_ts,
+            )
+            srm_status_for_decision = srm_result.status_code
+            sampling_unit = "episode_row_independent"
+
         breaker = self.killswitch.evaluate_and_enforce(
             domain_id=domain_id,
             srm_result=srm_result,
@@ -82,7 +118,7 @@ class RolloutDocketService:
         decision, rationale = decide_rollout_action(
             schedule_conflicted=schedule_conflicted,
             killswitch_tripped=breaker.state.tripped,
-            srm_status=srm_result.status_code,
+            srm_status=srm_status_for_decision,
             eval_verdict=seq_verdict.verdict,
         )
 
@@ -105,6 +141,8 @@ class RolloutDocketService:
             "domain_digest": domain.config_digest,
             "schedule_conflicted": schedule_conflicted,
             "overlap_count": len(overlap_audit.overlaps),
+            "sampling_unit": sampling_unit,
+            "srm_status": srm_status_for_decision,
             "srm_chi_square": round(srm_result.chi_square, 6),
             "srm_p_value": round(srm_result.p_value, 8),
             "cuped_effect": round(seq_verdict.cuped_effect, 6),
@@ -115,6 +153,8 @@ class RolloutDocketService:
             "blocked_variants": list(breaker.state.blocked_variants),
             "invalidated_cache_rows": breaker.invalidated_cache_rows,
             "breach_details": list(breaker.breach_details),
+            # M8 deterministic binge/簇证据摘要，参与 SHA-256 回执，重跑业务结果可验。
+            "binge_guard": binge_report.audit_summary() if binge_report is not None else None,
         }
 
         docket = build_rollout_docket(
@@ -124,7 +164,7 @@ class RolloutDocketService:
             decision=decision,
             domain_version=domain.lock_version,
             killswitch_version=breaker.state.lock_version,
-            srm_status=srm_result.status_code,
+            srm_status=srm_status_for_decision,
             eval_verdict=seq_verdict.verdict,
             audit_trail=audit_trail,
             created_at=ts,
@@ -152,6 +192,7 @@ class RolloutDocketService:
             verification=verification,
             propagation_trail=trail,
             post_gate_sample_routes=post_routes,
+            binge_report=binge_report.to_dict() if binge_report is not None else None,
         )
 
     def list_dockets(self, domain_id: str | None = None) -> list[RolloutDocket]:

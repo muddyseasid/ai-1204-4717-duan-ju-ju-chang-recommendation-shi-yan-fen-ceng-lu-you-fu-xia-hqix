@@ -23,6 +23,20 @@ def decide_rollout_action(
         return "STOP_LOSS_TRIPPED", "Negative guardrail or SRM breach triggered stop-loss"
     if srm_status in ("EMPTY_EXPOSURE_SLICE", "PARTIAL_EMPTY_SLICE", "INSUFFICIENT_EXPOSURES"):
         return "HOLD_LOW_TRAFFIC", f"Awaiting sufficient exposures ({srm_status})"
+    if srm_status == "ACTIVITY_DEPTH_SHIFT":
+        # Viewer-unit traffic is balanced; row-level imbalance is the strategy-driven
+        # binge depth increment and must not masquerade as a traffic mismatch.
+        if eval_verdict == "POSITIVE_SHIP":
+            return (
+                "APPROVE_RAMP",
+                "Viewer-unit SRM healthy; episode-row imbalance explained by binge depth "
+                f"shift; cluster sequential lift confirmed ({eval_verdict})",
+            )
+        return (
+            "HOLD_MONITOR",
+            f"Binge activity depth shift classified at viewer-unit SRM (traffic balanced); "
+            f"continue cluster monitoring ({eval_verdict})",
+        )
     if eval_verdict == "POSITIVE_SHIP":
         return "APPROVE_RAMP", "Guardrails healthy and sequential lift confirmed"
     return "HOLD_MONITOR", f"Continue monitoring ({eval_verdict}, srm={srm_status})"

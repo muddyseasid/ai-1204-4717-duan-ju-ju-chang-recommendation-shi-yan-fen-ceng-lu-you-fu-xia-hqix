@@ -10,5 +10,12 @@
   "max_completion_drop": -0.06,
   "fallback_variant": "control",
   "allowed_tiers": ["free", "trial", "vip_silver", "vip_gold"],
-  "allowed_cohorts": ["new_7d", "returning", "dormant"]
+  "allowed_cohorts": ["new_7d", "returning", "dormant"],
+  "binge_aware_gate": true,
+  "binge_episode_cap": 8,
+  "heavy_viewer_episodes": 20,
+  "depth_shift_ratio": 1.25,
+  "min_viewers_per_arm": 10,
+  "min_srm_viewers_total": 20,
+  "min_srm_record_rows": 20
 }

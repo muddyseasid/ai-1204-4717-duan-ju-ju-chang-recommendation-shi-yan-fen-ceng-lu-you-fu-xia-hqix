@@ -19,6 +19,8 @@ class WatchRecord:
     duration_seconds: float
     bounced: int = 0
     paid_cents: int = 0
+    drama_id: str = "unknown_drama"
+    episode_no: int = 1
 
     @property
     def completion_ratio(self) -> float:
@@ -39,6 +41,8 @@ class WatchRecord:
             duration_seconds=float(raw["duration_seconds"]),
             bounced=int(raw.get("bounced", 0)),
             paid_cents=int(raw.get("paid_cents", 0)),
+            drama_id=str(raw.get("drama_id", "unknown_drama")),
+            episode_no=int(raw.get("episode_no", 1)),
         )
 
 

@@ -16,6 +16,7 @@ from .audience_filter import (
     ScheduleValidationError,
     ViewerProfile,
 )
+from .binge_guard import BingeGuardService
 from .core.gate_store import GateStore, OptimisticLockConflict, load_policy_config
 from .domain_partition import (
     DomainCycleError,
@@ -36,6 +37,7 @@ ROUTE_TABLE: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/schedules/register", "summary": "Register schedules and audit overlaps"},
     {"method": "POST", "path": "/api/route", "summary": "Deterministic salted routing (single or batch)"},
     {"method": "POST", "path": "/api/probe/srm", "summary": "Chi-square SRM and zero-pay slice probe"},
+    {"method": "POST", "path": "/api/binge/analyze", "summary": "Binge-chain viewer-cluster dual-track SRM and cluster mSPRT report"},
     {"method": "POST", "path": "/api/eval/sequential", "summary": "PIT CUPED + Welford mSPRT evaluation"},
     {"method": "POST", "path": "/api/killswitch/evaluate", "summary": "Guardrail trip/reset with optimistic lock"},
     {"method": "GET", "path": "/api/dockets", "summary": "List persisted rollout/stop-loss dockets"},
@@ -103,6 +105,27 @@ def dispatch_request(
         if method == "POST" and path == "/api/probe/srm":
             probe = ImbalanceProbeService(store, policy=cfg)
             exp_id = str(payload["experiment_id"])
+            if payload.get("binge_aware") and (
+                payload.get("watch_events") is not None
+                or payload.get("records") is not None
+                or payload.get("start_ts") is not None
+            ):
+                # M8 viewer-cluster dual-track probe at the familiar SRM endpoint.
+                binge = BingeGuardService(store, policy=cfg)
+                binge_payload = dict(payload)
+                if "launch_ts" not in binge_payload and "start_ts" in payload:
+                    binge_payload["launch_ts"] = int(payload["start_ts"])
+                    binge_payload["eval_end_ts"] = int(payload["end_ts"])
+                if payload.get("watch_events") is not None or payload.get("records") is not None:
+                    res = binge.analyze_payload(binge_payload).probe
+                else:
+                    res = binge.analyze_from_store(
+                        exp_id,
+                        launch_ts=int(binge_payload["launch_ts"]),
+                        eval_end_ts=int(binge_payload["eval_end_ts"]),
+                        expected_weights=payload.get("expected_weights"),
+                    ).probe
+                return HTTPStatus.OK, res.to_dict()
             if "observations" in payload:
                 obs = [BucketObservation.from_dict(o) for o in payload["observations"]]
                 res = probe.probe_observations(
@@ -119,9 +142,39 @@ def dispatch_request(
                 )
             return HTTPStatus.OK, res.to_dict()
 
+        if method == "POST" and path == "/api/binge/analyze":
+            binge = BingeGuardService(store, policy=cfg)
+            if payload.get("watch_events") is not None or payload.get("records") is not None:
+                report = binge.analyze_payload(payload)
+            else:
+                report = binge.analyze_from_store(
+                    str(payload["experiment_id"]),
+                    launch_ts=int(payload["launch_ts"]),
+                    eval_end_ts=int(payload["eval_end_ts"]),
+                    treatment_variant=payload.get("treatment_variant"),
+                    expected_weights=payload.get("expected_weights"),
+                )
+            return HTTPStatus.OK, report.to_dict()
+
         if method == "POST" and path == "/api/eval/sequential":
             eval_svc = SequentialEvalService(store, policy=cfg)
             exp_id = str(payload["experiment_id"])
+            if payload.get("binge_aware"):
+                # M8 viewer-cluster capped mSPRT band; response keeps the
+                # SequentialVerdict JSON shape (sample_count is distinct viewers).
+                binge = BingeGuardService(store, policy=cfg)
+                if "watch_events" in payload:
+                    eval_svc.ingest_watch_logs(list(payload["watch_events"]))
+                if payload.get("watch_events") is not None or payload.get("records") is not None:
+                    verdict = binge.analyze_payload(payload).verdict
+                else:
+                    verdict = binge.analyze_from_store(
+                        exp_id,
+                        launch_ts=int(payload["launch_ts"]),
+                        eval_end_ts=int(payload["eval_end_ts"]),
+                        treatment_variant=payload.get("treatment_variant"),
+                    ).verdict
+                return HTTPStatus.OK, verdict.to_dict()
             if "watch_events" in payload:
                 eval_svc.ingest_watch_logs(list(payload["watch_events"]))
             if "records" in payload:

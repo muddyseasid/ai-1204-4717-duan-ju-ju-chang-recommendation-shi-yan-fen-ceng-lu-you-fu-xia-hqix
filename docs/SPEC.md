@@ -12,8 +12,15 @@ core.gate_store (SQLite WAL)
   <- imbalance_probe (M4) -> salt_router
   <- sequential_eval (M5)
   <- killswitch_engine (M6) -> domain_partition, imbalance_probe, sequential_eval
-  <- rollout_docket (M7) -> M1..M6
+  <- binge_guard (M8) -> imbalance_probe, sequential_eval, core
+  <- rollout_docket (M7) -> M1..M6, M8
 ```
+
+> M8 `binge_guard` 是连刷（多集 binge-watching）感知闸门：以 `viewer_id`（盐值分桶键）
+> 为唯一随机化单位做观众去重 SRM，以 `drama_id + episode_no` 切分连刷链，按
+> `min(单观众集数, binge_episode_cap)` 封顶权重聚合观众簇并输出簇稳健 mSPRT 置信带；
+> M7 发布单默认经 M8 取探针与序贯结论（策略开关 `binge_aware_gate`，可回退
+> `binge_aware=False` 的逐行旧路径）。
 
 ## 2. SQLite WAL 持久化表结构
 
@@ -36,6 +43,10 @@ core.gate_store (SQLite WAL)
 - `PARTIAL_EMPTY_SLICE`：部分实验组曝光为 0。
 - `INSUFFICIENT_EXPOSURES`：总曝光低于最小 SRM 检验阈值。
 - `SRM_ALERT`：卡方检验 `p_value < srm_alpha`，触发严重分流失配告警。
+- `ACTIVITY_DEPTH_SHIFT`（M8）：观众单位（去重 viewer）卡方健康、播剧记录行单位
+  卡方告警且处理组人均集数/对照组 ≥ `depth_shift_ratio`，判定为策略拉升追剧深度
+  导致的活跃增量，**不是流量失配**：`srm_alert=False`，不触发 SRM 熔断，发布单按
+  簇序贯结论继续 `HOLD_MONITOR`/`APPROVE_RAMP`。观众单位真实显著仍返回 `SRM_ALERT`。
 
 ### 3.2 序贯评估结论 (`sequential_eval`)
 - `DEGRADED_STOP`：Always-Valid mSPRT 显著退化或跳出率显著恶化，建议立即止损。
@@ -55,3 +66,31 @@ core.gate_store (SQLite WAL)
 2. `killswitch_engine` 触发或重置止损开关 -> 乐观锁版本递增 -> 清退 `routing_cache` 并写入 `KILLSWITCH_TRIPPED` / `GUARDRAIL_KILLSWITCH_TRIPPED`。
 3. `salt_router` 读取缓存时核验 `(domain_digest, salt_digest, killswitch_version)` -> 若不一致标记 `STALE_RECOMPUTED` 并按最新状态重算，命中熔断组时强制回退至 `control`。
 4. `rollout_docket` 汇总 M1..M6 状态、执行放量后路由抽检，签发带 SHA-256 摘要回执的案卷供复核验签。
+
+## 5. M8 连刷感知闸门契约 (`binge_guard`)
+
+- 样本单位：SRM 权威计数为窗口内每臂**去重 `viewer_id` 数**（与 `salt_router` 哈希键一致）；
+  `watch_events` 行数（集记录）仅作为 `record_srm` 诊断轨与活动深度指标。
+- 连刷链 `BingeChain`：按 `(viewer_id, drama_id)` 分组，以 `(episode_no, event_ts, event_id)`
+  规范排序，集号连续 `ep -> ep+1` 成链；重复集号记录留在同链；可选 `binge_chain_gap_seconds`
+  按时间间隔切链。链清单与全部归约不依赖输入顺序。
+- 观众簇 `ViewerCluster` / `BingeArmProfile`：每观众聚合完播均值、跳出率、CUPED 调整分；
+  簇权重 `w_v = min(episode_rows_v, binge_episode_cap)`（默认 cap=8）；臂有效样本量
+  `ESS_Kish = (Σw)² / Σw²`；簇均值方差 `Var(μ̂) = s_cluster² · Σw² / (Σw)²`
+  （单集观众时退化为旧的 `s²/n`），作为 mSPRT `combined_variance` 输入，置信带由
+  `compute_msprt_statistics` 的 Always-Valid 区间给出。
+- 放量门槛：每臂去重观众数 `< min_viewers_per_arm`（默认 10）时簇结论为
+  `INSUFFICIENT_DATA`，数百集行不能凑够门槛。
+- 确定性：服务入口先按规范键排序整批记录；`BingeGateReport.fingerprint` 为
+  `SHA-256(canonical({input_digest, business_key}))[:32]`；同一批记录逆序/轮换重跑，
+  `BingeGateReport.to_dict()` 逐值相等；发布单 `audit_trail.binge_guard` 摘要参与回执
+  哈希，固定 `now_ts` 重跑同一发布单得到相同 `receipt_hash` 与业务决策。
+- 入口：`BingeGuardService.analyze_records / analyze_from_store / analyze_payload`；
+  HTTP `POST /api/binge/analyze`（内联 `watch_events` 或按 `experiment_id` 读库）；
+  CLI `python -m shortplay_ab_gate.cli binge` 运行 `sample_data/binge_chain_pack.json`
+  五场景与重跑一致性校验。M7 `evaluate_and_issue_docket(binge_aware=True|False)`
+  默认启用 M8，案卷 `srm_status` 可能为新码 `ACTIVITY_DEPTH_SHIFT`，完整 M8 报告
+  挂在 `RolloutGateReport.binge_report`。
+- 策略键（`configs/gate_policy.json`）：`binge_aware_gate`、`binge_episode_cap`、
+  `heavy_viewer_episodes`、`depth_shift_ratio`、`min_viewers_per_arm`、
+  `min_srm_viewers_total`、`min_srm_record_rows`、`binge_chain_gap_seconds`。

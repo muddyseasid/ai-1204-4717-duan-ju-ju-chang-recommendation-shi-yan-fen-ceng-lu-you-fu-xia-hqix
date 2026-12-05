@@ -124,6 +124,7 @@ class RolloutGateReport:
     verification: DocketVerification
     propagation_trail: list[PropagationRecord] = field(default_factory=list)
     post_gate_sample_routes: list[dict[str, Any]] = field(default_factory=list)
+    binge_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -131,4 +132,5 @@ class RolloutGateReport:
             "verification": self.verification.to_dict(),
             "propagation_trail": [p.to_dict() for p in self.propagation_trail],
             "post_gate_sample_routes": list(self.post_gate_sample_routes),
+            "binge_guard": self.binge_report,
         }
